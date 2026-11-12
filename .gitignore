@@ -1,0 +1,22 @@
+# 构建产物，由 CI 或本地 build 生成
+*.toolpkg
+dist/*.map
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~
+
+# 依赖与缓存
+node_modules/
+.npm/
+.cache/
+
+# 本地私密配置，绝不入库
+.env
+.env.*
+secrets.json
+token.txt
