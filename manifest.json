@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "toolpkg_id": "com.operit.turn_cards",
+  "version": "1.0.0",
+  "api_version": "2.0.0",
+  "main": "dist/main.js",
+  "display_name": {
+    "zh": "卡片渲染",
+    "en": "Card Render",
+    "default": "Card Render"
+  },
+  "description": {
+    "zh": "把 AI 回复里的 HTML 卡片抓下来，用完整的 CSS 在独立页面里渲染出来。气泡不再露出裸代码，侧边栏一键查看精美排版。",
+    "en": "Captures HTML cards from AI replies and renders them in a dedicated page with full CSS styling.",
+    "default": "Captures HTML cards and renders them in a dedicated styled page."
+  },
+  "enabled_by_default": false,
+  "subpackages": [],
+  "resources": [],
+  "requires": []
+}
