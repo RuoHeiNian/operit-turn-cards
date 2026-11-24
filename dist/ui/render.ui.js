@@ -3,22 +3,35 @@
  * 卡片渲染页面 · Compose DSL
  *
  * 两屏结构：
- *   列表屏：列出全部对话（标题 / 条数 / 更新时间），点一个进入渲染屏
- *   渲染屏：读取该对话最近若干条消息，把里面的 HTML 卡片提出来，全屏渲染
+ *   列表屏：每个对话一张卡片，点开进入阅读屏
+ *   阅读屏：顶部 WebView 给内容，底部两个按钮
  *
- * 为什么不让它自己猜对话：不同对话属于不同世界观，抓错就全错了。
- * 所以对话必须由人来点，插件只负责把选中的那一个读出来。
- *
- * 数据全部实时读聊天记录，不依赖任何后台抓取，也不会碰气泡渲染。
+ * 组件限定：只用 Column / Button / Text / WebView / Dialog 五种。
  */
 
 var extract = require("../extract.js");
 var pageBuilder = require("../page.js");
+var themeLib = require("../theme.js");
+var cardDoc = pageBuilder.cardDoc;
+
+/* 阅读屏当前页的行数据放在模块级变量，不走 React state，
+ * 避免大对象在状态序列化时被宿主截断。 */
+var PAGE_ROWS = [];
+
+/* 输入框草稿。翻页会重建 WebView，草稿存在这里才不会被冲掉。 */
+var DRAFT_TEXT = "";
+
+/* 发送后等回复用的基线消息数，0 表示没有等待中的任务。 */
+var WAIT_BASE = 0;
+var CURRENT_CHAT = "";
+var SEND_HANDLER = null;
+var WAIT_TOKEN = 0;
 
 var HOST = "https://turn-cards.local";
 var PAGE_URL = HOST + "/render";
-var MAX_MESSAGES = 80;
+var MAX_MESSAGES = 40;
 var LIST_LIMIT = 200;
+var PREVIEW_LIMIT = 20;
 
 function respondHtml(text) {
   return {
@@ -34,6 +47,12 @@ function respondHtml(text) {
   };
 }
 
+function pageNoOf(url) {
+  var q = String(url || "").split("?")[1] || "";
+  var m = q.match(/(?:^|&)p=(\d+)/);
+  return m ? Number(m[1]) : 0;
+}
+
 function pathOf(url) {
   var s = String(url || "").trim();
   if (!s || s.indexOf(HOST) !== 0) return "";
@@ -43,7 +62,6 @@ function pathOf(url) {
   return noQuery.charAt(0) === "/" ? noQuery : "/" + noQuery;
 }
 
-/** 把 ISO 时间压成「月-日 时:分」，读列表时一眼能认出是哪个对话。 */
 function stampOf(raw) {
   var s = String(raw || "");
   if (!s) return "";
@@ -52,7 +70,6 @@ function stampOf(raw) {
   return s.slice(0, 16);
 }
 
-/** 拉全部对话，按更新时间倒序，最近动过的排前面。 */
 async function loadChats() {
   var rows = [];
   try {
@@ -66,7 +83,8 @@ async function loadChats() {
         title: String(c.title || "未命名对话"),
         updatedAt: String(c.updatedAt || ""),
         messageCount: Number(c.messageCount || 0),
-        isCurrent: !!c.isCurrent
+        isCurrent: !!c.isCurrent,
+        preview: ""
       });
     }
   } catch (e) {
@@ -80,14 +98,32 @@ async function loadChats() {
     return x < y ? 1 : -1;
   });
 
+  /* 给前若干个对话补一行预览，只读各自最后一条消息，条数太多就不拉了。 */
+  var head = Math.min(rows.length, PREVIEW_LIMIT);
+  for (var j = 0; j < head; j++) {
+    var row = rows[j];
+    var count = Number(row.messageCount || 0);
+    if (count <= 0) continue;
+    try {
+      var tail = await Tools.Chat.getMessagesRange(row.id, {
+        order: "asc",
+        start: count - 1,
+        end: count - 1
+      });
+      var last = tail && tail.messages && tail.messages[0];
+      if (last) {
+        var split = extract.splitMessage(String(last.content || ""));
+        var preview = String(split.text || "").replace(/\s+/g, " ").trim();
+        if (preview.length > 46) preview = preview.slice(0, 46) + "…";
+        row.preview = preview;
+      }
+    } catch (e) {}
+  }
+
   return rows;
 }
 
-/**
- * 读指定对话的最新若干条 AI 消息，把 HTML 卡片提出来。
- * 只扫尾部窗口，老消息里的卡片不去动它，避免一屏塞满过时内容。
- */
-async function collectCards(chatId) {
+async function collectPages(chatId) {
   if (!chatId) return [];
 
   var rows = [];
@@ -106,14 +142,28 @@ async function collectCards(chatId) {
     });
 
     var messages = (result && result.messages) || [];
-    for (var i = 0; i < messages.length; i++) {
+    var picked = { ai: null, user: null };
+    for (var i = messages.length - 1; i >= 0; i--) {
       var msg = messages[i];
-      if (!msg || msg.sender !== "ai") continue;
-      var found = extract.extractCards(String(msg.content || ""));
-      for (var j = 0; j < found.length; j++) {
-        rows.push({ html: found[j], timestamp: msg.timestamp });
-      }
+      if (!msg) continue;
+      var sender = String(msg.sender || "");
+      if (sender !== "ai" && sender !== "user") continue;
+      if (picked[sender]) continue;
+      var split = extract.splitMessage(String(msg.content || ""));
+      if (!split.text && split.cards.length === 0) continue;
+      picked[sender] = {
+        role: sender,
+        text: split.text,
+        cards: split.cards,
+        blocks: split.blocks,
+        timestamp: msg.timestamp
+      };
+      if (picked.ai && picked.user) break;
     }
+
+    /* 一问一答：问在上，答在下。 */
+    if (picked.user) rows.push(picked.user);
+    if (picked.ai) rows.push(picked.ai);
   } catch (e) {
     return [];
   }
@@ -140,24 +190,40 @@ function Screen(ctx) {
   var cache = cacheState[0];
   var setCache = cacheState[1];
 
-  var countState = ctx.useState("count", -1);
-  var count = countState[0];
-  var setCount = countState[1];
-
   var tickState = ctx.useState("tick", 0);
   var tick = tickState[0];
   var setTick = tickState[1];
+
+  /* 阅读屏当前页号，0 开始。翻页只改这个数再重载 WebView。 */
+  var pageState = ctx.useState("page", 0);
+  var pageNo = pageState[0];
+  var setPageNo = pageState[1];
+
+  var totalState = ctx.useState("total", 1);
+  var totalPages = totalState[0];
+  var setTotalPages = totalState[1];
 
   var busyState = ctx.useState("busy", false);
   var busy = busyState[0];
   var setBusy = busyState[1];
 
+  /* 外观设置。进页面时从磁盘读一次，改完立刻回写并重载 WebView。 */
+  var themeState = ctx.useState("theme", themeLib.loadWithFont());
+  var theme = themeState[0];
+  var setTheme = themeState[1];
+
   var controller = ctx.createWebViewController("turn_cards_browser");
 
+  function applyTheme(patch) {
+    var next = themeLib.resolve(Object.assign({}, theme, patch));
+    setTheme(next);
+    themeLib.save(next);
+    setCache("");
+    setTick(tick + 1);
+  }
+
   async function refreshList() {
-    if (busy) {
-      return;
-    }
+    if (busy) return;
     try {
       setBusy(true);
       var rows = await loadChats();
@@ -170,21 +236,25 @@ function Screen(ctx) {
   }
 
   async function openChat(chatId) {
-    if (busy) {
-      return;
-    }
+    if (busy) return;
     try {
       setBusy(true);
       setPick(chatId);
+      CURRENT_CHAT = String(chatId);
+      DRAFT_TEXT = "";
       setMode("render");
-      var rows = await collectCards(chatId);
+      setPageNo(0);
+      var rows = await collectPages(chatId);
+      PAGE_ROWS = rows;
+      var count = pageBuilder.pageCount(rows, { pageBudget: 3500 });
+      setTotalPages(count > 0 ? count : 1);
       var html = pageBuilder.buildPage(rows, {
         title: "卡片渲染",
-        subtitle: rows.length > 0 ? "共 " + rows.length + " 张" : "这个对话最近没有卡片",
-        emptyMessage: "这个对话最近 " + MAX_MESSAGES + " 条消息里没有 HTML 卡片。"
+        page: 0,
+        theme: theme,
+        emptyMessage: "这个对话最近 " + MAX_MESSAGES + " 条消息里没有可读内容。"
       });
       setCache(html);
-      setCount(rows.length);
       setTick(tick + 1);
     } catch (e) {
       var errHtml = pageBuilder.buildPage([], {
@@ -192,39 +262,62 @@ function Screen(ctx) {
         emptyMessage: "读取失败：" + String(e)
       });
       setCache(errHtml);
-      setCount(0);
+      setTotalPages(1);
       setTick(tick + 1);
     } finally {
       setBusy(false);
     }
   }
 
-  async function reloadSame() {
-    if (!pick) {
-      return;
-    }
-    await openChat(pick);
-  }
-
   function backToList() {
     setMode("list");
     setPick(null);
     setCache("");
-    setCount(-1);
   }
 
   function handleRequest(request) {
     try {
       var path = pathOf(request && request.url);
       if (!path) return { action: "allow" };
-      if (path !== "/render") return { action: "block" };
-      if (cache) return respondHtml(cache);
-      return respondHtml(
-        pageBuilder.buildPage([], {
-          title: "卡片渲染",
-          emptyMessage: "正在读取聊天记录"
-        })
-      );
+
+      if (path === "/render") {
+        var rows = PAGE_ROWS || [];
+        return respondHtml(
+          pageBuilder.buildPage(rows, {
+            title: "卡片渲染",
+            page: Math.max(0, Number(pageNo || 0)),
+            draft: DRAFT_TEXT,
+            theme: theme,
+            emptyMessage: "正在读取聊天记录"
+          })
+        );
+      }
+
+      var m = path.match(/^\/card\/(\d+)-(\d+)$/);
+      if (m) {
+        var rIdx = Number(m[1]);
+        var cIdx = Number(m[2]);
+        var emptyCard = '<html><head><meta charset="utf-8"></head><body></body></html>';
+        var rows = PAGE_ROWS || [];
+        var row = rows[rIdx];
+        if (!row) return respondHtml(emptyCard);
+        var blks = row.blocks || [];
+        if (blks.length) {
+          var seen = 0;
+          for (var b = 0; b < blks.length; b++) {
+            if (!blks[b] || blks[b].type !== "card" || !blks[b].value) continue;
+            if (seen === cIdx) return respondHtml(cardDoc(blks[b].value));
+            seen++;
+          }
+        } else {
+          var cards = row.cards || [];
+          var card = cards[cIdx];
+          if (card) return respondHtml(cardDoc(card));
+        }
+        return respondHtml(emptyCard);
+      }
+
+      return { action: "block" };
     } catch (e) {
       return respondHtml(
         pageBuilder.buildPage([], {
@@ -235,57 +328,262 @@ function Screen(ctx) {
     }
   }
 
-  /** 头部：标题 + 当前状态，右侧一个操作按钮。 */
-  function header(title, subtitle, actionLabel, onAction) {
-    return UI.Row(
-      {
-        fillMaxWidth: true,
-        padding: { horizontal: 16, vertical: 12 },
-        spacing: 10,
-        verticalAlignment: "center"
-      },
-      [
-        UI.Column({ weight: 1 }, [
+  /** 外观设置屏：分组列出全部选项，点一下立刻生效并写盘。 */
+  function appearanceScreen() {
+    var Mod = ctx.Modifier;
+    var tk = themeLib.tokens(theme);
+    var blocks = [];
+
+    function groupTitle(key, title, hint) {
+      blocks.push(
+        UI.Column(
+          { key: key, fillMaxWidth: true, padding: { horizontal: 4, vertical: 2 }, spacing: 2 },
+          [
+            UI.Text({
+              text: title,
+              style: "bodyLarge",
+              color: "#e8edf7",
+              fontWeight: "700"
+            }),
+            hint
+              ? UI.Text({ text: hint, style: "bodySmall", color: "#7c879c", maxLines: 2 })
+              : UI.Text({ text: "", style: "bodySmall", color: "#7c879c" })
+          ]
+        )
+      );
+    }
+
+    function optionRow(key, options, current, onPick) {
+      var buttons = [];
+      for (var i = 0; i < options.length; i++) {
+        var opt = options[i];
+        var active = String(opt.value) === String(current);
+        buttons.push(
+          UI.Button({
+            key: key + "-" + opt.value,
+            text: opt.label,
+            weight: 1,
+            enabled: !active,
+            onClick: (function (v) {
+              return function () { onPick(v); };
+            })(opt.value)
+          })
+        );
+        if (buttons.length === 3) {
+          blocks.push(
+            UI.Row(
+              { key: key + "-row-" + i, fillMaxWidth: true, padding: { horizontal: 2, vertical: 2 }, spacing: 6 },
+              buttons
+            )
+          );
+          buttons = [];
+        }
+      }
+      if (buttons.length) {
+        while (buttons.length < 3) {
+          buttons.push(
+            UI.Text({
+              key: key + "-pad-" + buttons.length,
+              text: "",
+              weight: 1,
+              style: "bodySmall",
+              color: "#00000000"
+            })
+          );
+        }
+        blocks.push(
+          UI.Row(
+            { key: key + "-row-tail", fillMaxWidth: true, padding: { horizontal: 2, vertical: 2 }, spacing: 6 },
+            buttons
+          )
+        );
+      }
+    }
+
+    function stepperRow(key, label, value, onDelta, min, max) {
+      var atMin = Number(value) <= min;
+      var atMax = Number(value) >= max;
+      blocks.push(
+        UI.Row(
+          { key: key, fillMaxWidth: true, padding: { horizontal: 2, vertical: 4 }, spacing: 6, verticalAlignment: "center" },
+          [
+            UI.Text({ key: key + "-label", text: label, weight: 1, style: "bodyMedium", color: "#c2cbdd" }),
+            UI.Button({
+              key: key + "-minus",
+              text: "−",
+              weight: 1,
+              enabled: !atMin,
+              onClick: function () { onDelta(-5); }
+            }),
+            UI.Text({
+              key: key + "-value",
+              text: String(value) + "%",
+              style: "bodySmall",
+              color: "#8b96ad",
+              fontWeight: "600"
+            }),
+            UI.Button({
+              key: key + "-plus",
+              text: "＋",
+              weight: 1,
+              enabled: !atMax,
+              onClick: function () { onDelta(5); }
+            })
+          ]
+        )
+      );
+    }
+
+    /* 配色方案 */
+    groupTitle("g-mode", "配色", "暮色偏灰蓝，比纯黑柔和；宣纸和青瓷是浅色，白天用");
+    var modeOpts = [];
+    for (var mk in themeLib.MODES) {
+      modeOpts.push({ value: mk, label: themeLib.MODES[mk].label });
+    }
+    optionRow("mode", modeOpts, theme.mode, function (v) { applyTheme({ mode: v }); });
+
+    /* 强调色 */
+    groupTitle("g-accent", "强调色", "影响页头标签、分隔线、引用竖线和斜体字");
+    var accentOpts = [];
+    for (var ak in themeLib.ACCENTS) {
+      accentOpts.push({ value: ak, label: themeLib.ACCENTS[ak].label });
+    }
+    optionRow("accent", accentOpts, theme.accent, function (v) { applyTheme({ accent: v }); });
+
+    /* 字体 */
+    groupTitle("g-font", "正文字体", "选一组预设；想用系统里的自定义字体，在下面那行填字体名");
+    var fontOpts = [];
+    for (var fk in themeLib.FONTS) {
+      fontOpts.push({ value: fk, label: themeLib.FONTS[fk].label });
+    }
+    optionRow("font", fontOpts, theme.font, function (v) { applyTheme({ font: v, fontCustom: "" }); });
+
+    blocks.push(
+      UI.Column(
+        { key: "g-custom", fillMaxWidth: true, padding: { horizontal: 4, vertical: 6 }, spacing: 4 },
+        [
           UI.Text({
-            text: title,
-            style: "titleMedium",
-            color: "#e8edf7",
-            fontWeight: "700"
+            text: theme.fontFile ? "已启用你的自定义字体" : "自定义字体：未启用",
+            style: "bodySmall",
+            color: "#8b96ad",
+            maxLines: 2
           }),
           UI.Text({
-            text: subtitle,
+            text: theme.fontFile
+              ? "文件：" + String(theme.fontFile).split("/").pop()
+              : "点下面的按钮载入 Operit 里导入的字体文件",
             style: "bodySmall",
-            color: "#8b96ad"
+            color: "#6b768c",
+            maxLines: 2
           })
-        ]),
-        UI.Surface(
-          {
-            onClick: onAction,
-            containerColor: busy ? "#3d4a5c" : "#7aa2f7",
-            contentColor: "#0d1017",
-            shape: { type: "pill" },
-            padding: { horizontal: 18, vertical: 9 }
-          },
-          UI.Text({
-            text: busy ? "读取中" : actionLabel,
-            style: "labelMedium",
-            color: "#0d1017",
-            fontWeight: "700"
+        ]
+      )
+    );
+
+    /* 自定义字体开关 */
+    var haveFont = !!theme.fontFile;
+    var probe = haveFont ? "" : themeLib.probeFontFile();
+    blocks.push(
+      UI.Row(
+        { key: "font-file-row", fillMaxWidth: true, padding: { horizontal: 2, vertical: 4 }, spacing: 8 },
+        [
+          UI.Button({
+            key: "font-file-on",
+            text: haveFont ? "已启用" : (probe ? "启用自己的字体" : "未找到字体文件"),
+            weight: 1,
+            enabled: !haveFont && !!probe,
+            onClick: function () {
+              var p = themeLib.probeFontFile();
+              if (p) applyTheme({ fontFile: p, fontCustom: "" });
+            }
+          }),
+          UI.Button({
+            key: "font-file-off",
+            text: "用套装字体",
+            weight: 1,
+            enabled: haveFont,
+            onClick: function () { applyTheme({ fontFile: "" }); }
           })
-        )
+        ]
+      )
+    );
+
+    /* 字号与行距 */
+    groupTitle("g-size", "字号", "正文基准字号，80 到 140 之间");
+    stepperRow("size", "正文字号", theme.size, function (d) {
+      applyTheme({ size: Number(theme.size) + d });
+    }, 80, 140);
+
+    stepperRow("lh", "行距", theme.lineHeight, function (d) {
+      applyTheme({ lineHeight: Number(theme.lineHeight) + d });
+    }, 80, 200);
+
+    stepperRow("width", "页宽", theme.width, function (d) {
+      applyTheme({ width: Number(theme.width) + d * 4 });
+    }, 480, 1100);
+
+    /* 底部操作 */
+    blocks.push(
+      UI.Row(
+        { key: "actions", fillMaxWidth: true, padding: { horizontal: 2, vertical: 10 }, spacing: 8 },
+        [
+          UI.Button({
+            key: "reset-theme",
+            text: "恢复默认",
+            weight: 1,
+            onClick: function () {
+              var def = themeLib.resolve(themeLib.DEFAULTS);
+              setTheme(def);
+              themeLib.save(def);
+              setCache("");
+              setTick(tick + 1);
+            }
+          }),
+          UI.Button({
+            key: "back-from-style",
+            text: "完成",
+            weight: 1,
+            onClick: function () { setMode("list"); }
+          })
+        ]
+      )
+    );
+
+    return UI.Column(
+      { fillMaxSize: true, backgroundColor: "#0b0d12" },
+      [
+        UI.Column(
+          { fillMaxWidth: true, padding: { horizontal: 16, vertical: 14 }, spacing: 6 },
+          [
+            UI.Text({
+              text: "外观设置",
+              style: "titleLarge",
+              color: "#e8edf7",
+              fontWeight: "700"
+            }),
+            UI.Text({
+              text: "改一项立刻生效，配置保存在插件目录的 theme.json",
+              style: "bodySmall",
+              color: "#8b96ad",
+              maxLines: 2
+            })
+          ]
+        ),
+        UI.LazyColumn({ key: "style-list", weight: 1, fillMaxWidth: true }, blocks)
       ]
     );
   }
 
-  /** 列表屏：一个对话一行，标题在上，条数和时间在下。 */
   function listScreen() {
     var items = [];
     var rows = chats || [];
+    var Mod = ctx.Modifier;
 
     if (rows.length === 0) {
       items.push(
         UI.Text({
-          text: busy ? "正在读取对话列表" : "没有读到对话，点右上角刷新试试",
+          key: "empty-state",
+          text: busy ? "正在读取对话列表" : "没有读到对话，点下面的刷新重试",
           style: "bodyMedium",
           color: "#8b96ad",
           padding: { horizontal: 20, vertical: 24 }
@@ -293,6 +591,14 @@ function Screen(ctx) {
       );
     }
 
+    function makeOpener(chatId) {
+      return function () {
+        openChat(chatId);
+      };
+    }
+
+    /* 每张卡：标题、最新一条消息的开头、条数时间。两列并排，卡片化留白。 */
+    var pair = [];
     for (var i = 0; i < rows.length; i++) {
       var c = rows[i];
       var meta = c.messageCount + " 条";
@@ -300,143 +606,219 @@ function Screen(ctx) {
       if (stamp) meta = meta + " · " + stamp;
       if (c.isCurrent) meta = meta + " · 当前";
 
-      items.push(
-        UI.Surface(
+      pair.push(
+        UI.Column(
           {
-            onClick: function () {
-              openChat(c.id);
-            },
-            fillMaxWidth: true,
-            containerColor: "#161b25",
-            contentColor: "#e8edf7",
-            shape: { type: "rounded", radius: 12 },
-            margin: { horizontal: 14, bottom: 8 }
+            key: "card-" + c.id,
+            weight: 1,
+            margin: { horizontal: 7, bottom: 8 },
+            spacing: 7,
+            padding: { horizontal: 12, vertical: 14 },
+            modifier: Mod
+              .clip({ cornerRadius: 18 })
+              .background({ value: "#1e2536", alpha: 0.62 }, { cornerRadius: 18 })
+              .border(1, { value: "#8ca0c8", alpha: 0.14 }, { cornerRadius: 18 })
+              .combinedClickable({ onClick: makeOpener(c.id) })
           },
-          UI.Row(
-            {
-              fillMaxWidth: true,
-              padding: { horizontal: 16, vertical: 14 },
-              spacing: 12,
-              verticalAlignment: "center"
-            },
-            [
-              UI.Column({ weight: 1 }, [
-                UI.Text({
-                  text: c.title,
-                  style: "bodyLarge",
-                  color: "#e8edf7",
-                  fontWeight: "600",
-                  maxLines: 1
-                }),
-                UI.Text({
-                  text: meta,
-                  style: "bodySmall",
-                  color: "#7f8ba3",
-                  maxLines: 1
-                })
-              ]),
-              UI.Text({
-                text: "›",
-                style: "titleLarge",
-                color: "#5d6a82"
-              })
-            ]
-          )
+          [
+            UI.Text({
+              text: c.title,
+              style: "bodyLarge",
+              color: "#e8edf7",
+              fontWeight: "600",
+              maxLines: 2,
+              overflow: "ellipsis"
+            }),
+            UI.Text({
+              text: c.preview || "",
+              style: "bodySmall",
+              color: "#8e9bb2",
+              maxLines: 3,
+              overflow: "ellipsis"
+            }),
+            UI.Text({
+              text: meta,
+              style: "bodySmall",
+              color: "#6b7890",
+              maxLines: 1,
+              overflow: "ellipsis"
+            })
+          ]
         )
       );
+
+      if (pair.length === 2 || i === rows.length - 1) {
+        if (pair.length === 1) {
+          pair.push(UI.Text({ key: "filler-" + i, text: "", weight: 1, style: "bodySmall" }));
+        }
+        items.push(
+          UI.Row({ key: "row-" + i, fillMaxWidth: true, padding: { horizontal: 4 } }, pair)
+        );
+        pair = [];
+      }
     }
 
     return UI.Column(
-      { fillMaxSize: true, backgroundColor: "#0d1017", onLoad: refreshList },
+      { fillMaxSize: true, backgroundColor: "#0b0d12", onLoad: refreshList },
       [
-        header("选择对话", rows.length + " 个对话", "刷新", refreshList),
-        UI.Column({ weight: 1, scrollable: true }, items)
+        UI.Column(
+          {
+            fillMaxWidth: true,
+            padding: { horizontal: 16, vertical: 14 },
+            spacing: 8
+          },
+          [
+            UI.Text({
+              text: "卡片渲染",
+              style: "titleLarge",
+              color: "#e8edf7",
+              fontWeight: "700"
+            }),
+            UI.Text({
+              text: rows.length + " 个对话 · 选一个进去读",
+              style: "bodySmall",
+              color: "#8b96ad"
+            })
+          ]
+        ),
+        UI.LazyColumn({ key: "chat-list", weight: 1, fillMaxWidth: true }, items),
+        UI.Column(
+          { fillMaxWidth: true, padding: { horizontal: 14, vertical: 10 }, spacing: 8 },
+          [
+            UI.Row(
+              { key: "list-actions", fillMaxWidth: true, spacing: 8 },
+              [
+                UI.Button(
+                  { key: "btn-refresh", onClick: refreshList, weight: 1 },
+                  UI.Text({
+                    text: busy ? "读取中" : "刷新列表",
+                    style: "labelMedium",
+                    color: "#0d1017",
+                    fontWeight: "700"
+                  })
+                ),
+                UI.Button(
+                  { key: "btn-style", onClick: function () { setMode("appearance"); }, weight: 1 },
+                  UI.Text({
+                    text: "外观",
+                    style: "labelMedium",
+                    color: "#0d1017",
+                    fontWeight: "700"
+                  })
+                )
+              ]
+            )
+          ]
+        )
       ]
     );
   }
 
-  /** 渲染屏：WebView 铺满，头部带返回。 */
+  /** 阅读屏：WebView 占满上部，底部是翻页、外观、返回列表。 */
   function renderScreen() {
     var pageUrl = PAGE_URL + "?r=" + tick + "&c=" + String(pick || "");
-    var countLabel = busy
-      ? "读取中"
-      : count < 0
-      ? "尚未读取"
-      : count + " 张卡片";
 
-    return UI.Column(
-      { fillMaxSize: true, backgroundColor: "#0d1017" },
-      [
-        UI.Row(
+    var canPrev = Number(pageNo) > 0;
+    var canNext = Number(pageNo) < Number(totalPages) - 1;
+
+    function gotoPage(target) {
+      var next = Math.max(0, Number(target));
+      if (next > Number(totalPages) - 1) next = Number(totalPages) - 1;
+      if (next === Number(pageNo)) return;
+      setPageNo(next);
+      setTick(tick + 1);
+    }
+
+    var pagerBar = totalPages > 1
+      ? UI.Row(
           {
             fillMaxWidth: true,
-            padding: { horizontal: 16, vertical: 12 },
-            spacing: 10,
+            padding: { horizontal: 14, vertical: 8 },
+            spacing: 8,
             verticalAlignment: "center"
           },
           [
-            UI.Surface(
-              {
-                onClick: backToList,
-                containerColor: "#1d2430",
-                contentColor: "#c8d3e6",
-                shape: { type: "pill" },
-                padding: { horizontal: 14, vertical: 9 }
-              },
-              UI.Text({
-                text: "返回",
-                style: "labelMedium",
-                color: "#c8d3e6",
-                fontWeight: "700"
-              })
-            ),
-            UI.Column({ weight: 1 }, [
-              UI.Text({
-                text: "卡片渲染",
-                style: "titleMedium",
-                color: "#e8edf7",
-                fontWeight: "700"
-              }),
-              UI.Text({
-                text: countLabel,
-                style: "bodySmall",
-                color: "#8b96ad"
-              })
-            ]),
-            UI.Surface(
-              {
-                onClick: reloadSame,
-                containerColor: busy ? "#3d4a5c" : "#7aa2f7",
-                contentColor: "#0d1017",
-                shape: { type: "pill" },
-                padding: { horizontal: 18, vertical: 9 }
-              },
-              UI.Text({
-                text: busy ? "读取中" : "刷新",
-                style: "labelMedium",
-                color: "#0d1017",
-                fontWeight: "700"
-              })
-            )
+            UI.Button({
+              key: "page-prev",
+              text: "上一页",
+              enabled: canPrev,
+              weight: 1,
+              onClick: function () { gotoPage(Number(pageNo) - 1); }
+            }),
+            UI.Text({
+              key: "page-hint",
+              text: (Number(pageNo) + 1) + " / " + totalPages,
+              style: "bodySmall",
+              color: "#8b96ad"
+            }),
+            UI.Button({
+              key: "page-next",
+              text: "下一页",
+              enabled: canNext,
+              weight: 1,
+              onClick: function () { gotoPage(Number(pageNo) + 1); }
+            })
           ]
-        ),
-        UI.WebView({
-          weight: 1,
+        )
+      : null;
+
+    var children = [
+      UI.WebView({
+        weight: 1,
+        fillMaxWidth: true,
+        controller: controller,
+        key: "turn_cards_webview_" + tick,
+        url: pageUrl,
+        javaScriptEnabled: true,
+        domStorageEnabled: true,
+        supportZoom: false,
+        useWideViewPort: true,
+        loadWithOverviewMode: false,
+        onInterceptRequest: handleRequest
+      }),
+      UI.Column(
+        {
           fillMaxWidth: true,
-          controller: controller,
-          key: "turn_cards_webview_" + tick,
-          url: pageUrl,
-          javaScriptEnabled: true,
-          domStorageEnabled: true,
-          supportZoom: false,
-          useWideViewPort: true,
-          loadWithOverviewMode: false,
-          onInterceptRequest: handleRequest
-        })
-      ]
+          padding: { horizontal: 14, vertical: 10 },
+          spacing: 8
+        },
+        [
+          UI.Row(
+            { key: "render-actions", fillMaxWidth: true, spacing: 8 },
+            [
+              UI.Button(
+                { key: "btn-back", onClick: backToList, weight: 1 },
+                UI.Text({
+                  text: "‹ 返回对话列表",
+                  style: "labelMedium",
+                  color: "#c8d3e6",
+                  fontWeight: "700"
+                })
+              ),
+              UI.Button(
+                { key: "btn-style2", onClick: function () { setMode("appearance"); }, weight: 1 },
+                UI.Text({
+                  text: "外观",
+                  style: "labelMedium",
+                  color: "#c8d3e6",
+                  fontWeight: "700"
+                })
+              )
+            ]
+          )
+        ]
+      )
+    ];
+
+    if (pagerBar) children.splice(1, 0, pagerBar);
+
+    return UI.Column(
+      { fillMaxSize: true, backgroundColor: "#0b0d12" },
+      children
     );
   }
 
+  if (mode === "appearance") return appearanceScreen();
   return mode === "render" ? renderScreen() : listScreen();
 }
 
