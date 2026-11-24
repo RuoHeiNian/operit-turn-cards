@@ -89,7 +89,6 @@ function registerToolPkg() {
         route: ROUTE,
         surface: "main_sidebar_plugins",
         title: { zh: "卡片渲染", en: "Card Render" },
-        icon: "AutoAwesome",
         order: 120
       });
     }
