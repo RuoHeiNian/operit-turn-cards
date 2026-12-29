@@ -113,6 +113,50 @@ function collect(raw) {
     pos = cclose + 7;
   }
 
+  /* 四、裸 <div> … </div> 块。有些对话直接把卡片源码写在回复里，
+     外面不包 <html> 也不包 <card>，以前一律当正文，用户只看到一屏代码。
+     按嵌套深度配对，数到深度归零才算这张卡收口。 */
+  pos = 0;
+  while (true) {
+    var dstart = lower.indexOf("<div", pos);
+    if (dstart < 0) break;
+    if (!isTagAt(lower, dstart, "<div")) {
+      pos = dstart + 4;
+      continue;
+    }
+    var depth = 0;
+    var dp = dstart;
+    var dend = -1;
+    while (dp < lower.length) {
+      var no = lower.indexOf("<div", dp);
+      var nc = lower.indexOf("</div", dp);
+      if (nc < 0) break;
+      if (no >= 0 && no < nc) {
+        depth++;
+        dp = no + 4;
+      } else {
+        depth--;
+        dp = nc + 6;
+        if (depth <= 0) {
+          dend = dp;
+          break;
+        }
+      }
+    }
+    if (dend < 0) {
+      var tailDiv = text.slice(dstart).trim();
+      if (tailDiv) {
+        ranges.push({ start: dstart, end: text.length, html: tailDiv });
+      }
+      break;
+    }
+    var dpiece = text.slice(dstart, dend).trim();
+    if (dpiece) {
+      ranges.push({ start: dstart, end: dend, html: dpiece });
+    }
+    pos = dend;
+  }
+
   ranges.sort(function (a, b) { return a.start - b.start; });
 
   /* 起点相同的只留一份，围栏和裸标签会各命中一次。 */
