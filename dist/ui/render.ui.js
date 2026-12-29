@@ -12,11 +12,17 @@
 var extract = require("../extract.js");
 var pageBuilder = require("../page.js");
 var themeLib = require("../theme.js");
+var marks = require("../marks.js");
 var cardDoc = pageBuilder.cardDoc;
 
 /* 阅读屏当前页的行数据放在模块级变量，不走 React state，
  * 避免大对象在状态序列化时被宿主截断。 */
 var PAGE_ROWS = [];
+
+/* 翻页不再重建 WebView，页面会自己来问现在该第几页。
+   这两个数放在模块级，不靠状态闭包，省得回调拿到旧值。 */
+var CUR_PAGE = 0;
+var CUR_TOTAL = 1;
 
 /* 输入框草稿。翻页会重建 WebView，草稿存在这里才不会被冲掉。 */
 var DRAFT_TEXT = "";
@@ -33,6 +39,31 @@ var MAX_MESSAGES = 40;
 var LIST_LIMIT = 200;
 var PREVIEW_LIMIT = 20;
 
+/**
+ * 从 /mark/xxx?d=... 里取出网页上报来的划线坐标。
+ * 解不出来就返回 null，调用方照常继续，不因为一次坏请求炸掉。
+ */
+function parseMarkPayload(url) {
+  try {
+    var s = String(url || "");
+    var i = s.indexOf("?d=");
+    if (i < 0) return null;
+    var raw = s.slice(i + 3);
+    var amp = raw.indexOf("&");
+    if (amp >= 0) raw = raw.slice(0, amp);
+    var obj = JSON.parse(decodeURIComponent(raw));
+    if (!obj || typeof obj.text !== "string") return null;
+    return {
+      msg: String(obj.msg || ""),
+      start: Number(obj.start || 0),
+      end: Number(obj.end || 0),
+      text: String(obj.text || "")
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
 function respondHtml(text) {
   return {
     action: "respond",
@@ -43,6 +74,20 @@ function respondHtml(text) {
       reasonPhrase: "OK",
       headers: { "Cache-Control": "no-store" },
       text: text
+    }
+  };
+}
+
+function respondJson(obj) {
+  return {
+    action: "respond",
+    response: {
+      mimeType: "application/json",
+      encoding: "UTF-8",
+      statusCode: 200,
+      reasonPhrase: "OK",
+      headers: { "Cache-Control": "no-store" },
+      text: JSON.stringify(obj)
     }
   };
 }
@@ -186,9 +231,6 @@ function Screen(ctx) {
   var pick = pickState[0];
   var setPick = pickState[1];
 
-  var cacheState = ctx.useState("cache", "");
-  var cache = cacheState[0];
-  var setCache = cacheState[1];
 
   var tickState = ctx.useState("tick", 0);
   var tick = tickState[0];
@@ -207,10 +249,40 @@ function Screen(ctx) {
   var busy = busyState[0];
   var setBusy = busyState[1];
 
+  /* 阅读页内嵌的外观面板，展开时 WebView 仍然可见，改一项立刻能在上面看到。 */
+  var panelState = ctx.useState("stylePanel", false);
+  var stylePanel = panelState[0];
+  var setStylePanel = panelState[1];
+  var advState = ctx.useState("adv", false);
+  var adv = advState[0];
+  var setAdv = advState[1];
+
   /* 外观设置。进页面时从磁盘读一次，改完立刻回写并重载 WebView。 */
   var themeState = ctx.useState("theme", themeLib.loadWithFont());
   var theme = themeState[0];
   var setTheme = themeState[1];
+
+  /* 待提交的划线段数，显示在阅读页底部，提示「还能继续划」。 */
+  var markHeldState = ctx.useState("markHeld", 0);
+  var markHeld = markHeldState[0];
+  var setMarkHeld = markHeldState[1];
+
+  /* 提交成功后的一条短提示，几秒后自己消失。 */
+  var markToastState = ctx.useState("markToast", "");
+  var markToast = markToastState[0];
+  var setMarkToast = markToastState[1];
+
+  /** 当前打开的对话标题，书的名字直接取它。 */
+  function currentChatTitle() {
+    var id = String(pick || CURRENT_CHAT || "");
+    var list = chats || [];
+    for (var i = 0; i < list.length; i++) {
+      if (String(list[i] && list[i].id) === id) {
+        return String(list[i].title || list[i].name || "");
+      }
+    }
+    return "未命名对话";
+  }
 
   var controller = ctx.createWebViewController("turn_cards_browser");
 
@@ -218,7 +290,9 @@ function Screen(ctx) {
     var next = themeLib.resolve(Object.assign({}, theme, patch));
     setTheme(next);
     themeLib.save(next);
-    setCache("");
+    /* 不在这里预生成页面。圆体字库进 CSS 后一份页面有六兆多，
+       提前 build 会把主线程按住，按钮点了像没反应。
+       只推 tick，WebView 重建后由 /render 现算。 */
     setTick(tick + 1);
   }
 
@@ -242,26 +316,25 @@ function Screen(ctx) {
       setPick(chatId);
       CURRENT_CHAT = String(chatId);
       DRAFT_TEXT = "";
+
+      /* 把磁盘上还没提交的草稿段数读回内存，翻页时提示条才不会从 0 开始。 */
+      marks.syncHeld(String(chatId)).then(function (n) {
+        setMarkHeld(Number(n) || 0);
+      }).catch(function () {
+        setMarkHeld(0);
+      });
+
       setMode("render");
       setPageNo(0);
+      CUR_PAGE = 0;
       var rows = await collectPages(chatId);
       PAGE_ROWS = rows;
       var count = pageBuilder.pageCount(rows, { pageBudget: 3500 });
+      CUR_TOTAL = count > 0 ? count : 1;
       setTotalPages(count > 0 ? count : 1);
-      var html = pageBuilder.buildPage(rows, {
-        title: "卡片渲染",
-        page: 0,
-        theme: theme,
-        emptyMessage: "这个对话最近 " + MAX_MESSAGES + " 条消息里没有可读内容。"
-      });
-      setCache(html);
       setTick(tick + 1);
     } catch (e) {
-      var errHtml = pageBuilder.buildPage([], {
-        title: "卡片渲染",
-        emptyMessage: "读取失败：" + String(e)
-      });
-      setCache(errHtml);
+      CUR_TOTAL = 1;
       setTotalPages(1);
       setTick(tick + 1);
     } finally {
@@ -272,7 +345,6 @@ function Screen(ctx) {
   function backToList() {
     setMode("list");
     setPick(null);
-    setCache("");
   }
 
   function handleRequest(request) {
@@ -282,15 +354,106 @@ function Screen(ctx) {
 
       if (path === "/render") {
         var rows = PAGE_ROWS || [];
+        var chatId = String(pick || CURRENT_CHAT || "");
         return respondHtml(
           pageBuilder.buildPage(rows, {
             title: "卡片渲染",
-            page: Math.max(0, Number(pageNo || 0)),
+            page: Math.max(0, Number(CUR_PAGE || 0)),
             draft: DRAFT_TEXT,
+            held: marks.heldCount(chatId),
             theme: theme,
             emptyMessage: "正在读取聊天记录"
           })
         );
+      }
+
+      /* 翻页时页面自己来问两件事：现在该第几页，那一页的正文长什么样。 */
+      if (path === "/state") {
+        return respondJson({ p: Number(CUR_PAGE || 0), t: Number(CUR_TOTAL || 1) });
+      }
+
+      if (path === "/pagebody") {
+        var parts = String((request && request.url) || "").split("p=");
+        var pn = parts.length > 1 ? (parseInt(parts[1], 10) || 0) : 0;
+        return respondHtml(
+          pageBuilder.pageBody(PAGE_ROWS || [], {
+            page: pn,
+            theme: theme,
+            emptyMessage: "正在读取聊天记录"
+          })
+        );
+      }
+
+      /* 双指缩放用的是整页 zoom，文字自己折行铺满，不是浏览器的视觉缩放。
+         页面里算好倍数后到这里报一声，把值存回主题。 */
+      if (path === "/pinch") {
+        var zm = String((request && request.url) || "").match(/[?&]z=(\d+)/);
+        var zv = zm ? Number(zm[1]) : 100;
+        var zt = themeLib.resolve(Object.assign({}, theme, { zoom: zv }));
+        setTheme(zt);
+        themeLib.save(zt);
+        return {
+          action: "respond",
+          response: {
+            mimeType: "text/plain",
+            encoding: "UTF-8",
+            statusCode: 200,
+            reasonPhrase: "OK",
+            headers: { "Cache-Control": "no-store" },
+            text: "ok"
+          }
+        };
+      }
+
+      /* ---- 划线相关 ----
+         网页里点按钮就打到这三个地址，写法都是 fire-and-forget，
+         返回一个空响应让 fetch 正常结束。 */
+
+      if (path === "/mark/add" || path === "/mark/commit" || path === "/mark/cancel") {
+        var chatId2 = String(pick || CURRENT_CHAT || "");
+        var frag = parseMarkPayload(request && request.url);
+
+        /* 文件接口是异步的，这里不能等：先把响应回给网页，
+           真正的读写在 Promise 里跑，完成后再更新界面状态。
+           整个请求处理处在最外层的 try 里，所以这里不必再套一层。 */
+        try {
+          marks.migrateLegacy();
+        } catch (e) {}
+
+        try {
+          if (path === "/mark/add") {
+            marks.addFragment(chatId2, frag).then(function (n) {
+              setMarkHeld(Number(n) || 0);
+            });
+          } else if (path === "/mark/commit") {
+            var title = String(currentChatTitle() || "未命名对话");
+            marks.commitDraft(chatId2, title, frag).then(function (pageIdx) {
+              setMarkHeld(0);
+              if (Number(pageIdx) >= 0) {
+                setMarkToast("已存到《" + title + "》");
+              } else {
+                setMarkToast("这次没划到东西，没存");
+              }
+              setTick(tick + 1);
+            });
+          } else {
+            marks.cancelDraft().then(function () {
+              setMarkHeld(0);
+            });
+          }
+        } catch (e) {}
+
+        return {
+          action: "respond",
+          response: {
+            mimeType: "text/plain",
+            encoding: "UTF-8",
+            statusCode: 200,
+            reasonPhrase: "OK",
+            headers: { "Cache-Control": "no-store" },
+            text: "ok"
+          }
+        };
       }
 
       var m = path.match(/^\/card\/(\d+)-(\d+)$/);
@@ -456,7 +619,7 @@ function Screen(ctx) {
     for (var fk in themeLib.FONTS) {
       fontOpts.push({ value: fk, label: themeLib.FONTS[fk].label });
     }
-    optionRow("font", fontOpts, theme.font, function (v) { applyTheme({ font: v, fontCustom: "" }); });
+    optionRow("font", fontOpts, theme.font, function (v) { applyTheme({ font: v, fontCustom: "", fontFile: "" }); });
 
     blocks.push(
       UI.Column(
@@ -535,7 +698,6 @@ function Screen(ctx) {
               var def = themeLib.resolve(themeLib.DEFAULTS);
               setTheme(def);
               themeLib.save(def);
-              setCache("");
               setTick(tick + 1);
             }
           }),
@@ -571,6 +733,239 @@ function Screen(ctx) {
         ),
         UI.LazyColumn({ key: "style-list", weight: 1, fillMaxWidth: true }, blocks)
       ]
+    );
+  }
+
+  /** 一行带左侧标签的控件，标签固定宽度，右边内容等分。 */
+  function labeledRow(key, label, controls) {
+    var cells = [
+      UI.Text({
+        key: key + "-lbl",
+        text: label,
+        style: "bodySmall",
+        color: "#8b96ad",
+        fontWeight: "700"
+      })
+    ];
+    for (var i = 0; i < controls.length; i++) cells.push(controls[i]);
+    return UI.Row(
+      { key: key, fillMaxWidth: true, spacing: 4, verticalAlignment: "center" },
+      cells
+    );
+  }
+
+  /** 阅读页上方的紧凑外观浮层，展开时下方的卡片依然可见。 */
+  function styleBar() {
+    var nodes = [];
+
+    /* 配色 */
+    var modeKeys = ["dim", "dark", "light", "sepia", "porcelain"];
+    var modeShort = { dim: "暮", dark: "夜", light: "晨", sepia: "纸", porcelain: "瓷" };
+    var mBtns = [];
+    for (var i = 0; i < modeKeys.length; i++) {
+      mBtns.push(
+        UI.Button({
+          key: "m-" + modeKeys[i],
+          text: modeShort[modeKeys[i]],
+          weight: 1,
+          enabled: theme.mode !== modeKeys[i],
+          onClick: (function (k) {
+            return function () { applyTheme({ mode: k }); };
+          })(modeKeys[i])
+        })
+      );
+    }
+    nodes.push(labeledRow("row-mode", "配色", mBtns));
+
+    /* 字号 */
+    nodes.push(
+      labeledRow("row-size", "字号", [
+        UI.Button({
+          key: "sz-minus",
+          text: "−",
+          weight: 1,
+          enabled: Number(theme.size) > 80,
+          onClick: function () { applyTheme({ size: Number(theme.size) - 5 }); }
+        }),
+        UI.Text({
+          key: "sz-val",
+          text: "字号 " + theme.size + "%",
+          style: "bodySmall",
+          color: "#e2c98a",
+          fontWeight: "700"
+        }),
+        UI.Button({
+          key: "sz-plus",
+          text: "＋",
+          weight: 1,
+          enabled: Number(theme.size) < 140,
+          onClick: function () { applyTheme({ size: Number(theme.size) + 5 }); }
+        })
+      ])
+    );
+
+    /* 行距 */
+    nodes.push(
+      labeledRow("row-lh", "行距", [
+        UI.Button({
+          key: "lh-minus",
+          text: "−",
+          weight: 1,
+          enabled: Number(theme.lineHeight) > 80,
+          onClick: function () { applyTheme({ lineHeight: Number(theme.lineHeight) - 5 }); }
+        }),
+        UI.Text({
+          key: "lh-val",
+          text: "行距 " + theme.lineHeight + "%",
+          style: "bodySmall",
+          color: "#e2c98a",
+          fontWeight: "700"
+        }),
+        UI.Button({
+          key: "lh-plus",
+          text: "＋",
+          weight: 1,
+          enabled: Number(theme.lineHeight) < 200,
+          onClick: function () { applyTheme({ lineHeight: Number(theme.lineHeight) + 5 }); }
+        })
+      ])
+    );
+
+    /* 字体：五个都要能点 */
+    var fontKeys = ["serif", "sans", "kai", "youyuan", "system"];
+    var fontShort = { serif: "宋", sans: "黑", kai: "楷", youyuan: "圆", system: "系" };
+    var fBtns = [];
+    for (var k = 0; k < fontKeys.length; k++) {
+      fBtns.push(
+        UI.Button({
+          key: "f-" + fontKeys[k],
+          text: fontShort[fontKeys[k]],
+          weight: 1,
+          enabled: !(theme.font === fontKeys[k] && !theme.fontFile),
+          onClick: (function (key) {
+            return function () { applyTheme({ font: key, fontFile: "", fontCustom: "" }); };
+          })(fontKeys[k])
+        })
+      );
+    }
+    nodes.push(labeledRow("row-font", "字体", fBtns));
+
+    /* 自定义字体单独一行，给足宽度 */
+    var haveFont = !!theme.fontFile;
+    nodes.push(
+      labeledRow("row-own", "自带", [
+        UI.Button({
+          key: "own-on",
+          text: haveFont ? "已启用你的字体" : "启用你的字体",
+          weight: 2,
+          enabled: !haveFont,
+          onClick: function () {
+            var p = themeLib.probeFontFile();
+            if (p) applyTheme({ fontFile: p, fontCustom: "" });
+          }
+        }),
+        UI.Button({
+          key: "own-off",
+          text: "用套装",
+          weight: 1,
+          enabled: haveFont,
+          onClick: function () { applyTheme({ fontFile: "" }); }
+        })
+      ])
+    );
+
+    /* 断句与缩放 */
+    nodes.push(
+      labeledRow("row-misc", "断句", [
+        UI.Button({
+          key: "sb-toggle",
+          text: theme.sentenceBreak ? "句号换行 开" : "句号换行 关",
+          weight: 2,
+          onClick: function () { applyTheme({ sentenceBreak: !theme.sentenceBreak }); }
+        }),
+        UI.Button({
+          key: "adv-toggle",
+          text: adv ? "收起" : "更多",
+          weight: 1,
+          onClick: function () { setAdv(!adv); }
+        })
+      ])
+    );
+
+    /* 展开后的强调色与复位 */
+    if (adv) {
+      var accentKeys = ["blue", "purple", "gold", "green", "rose", "mono"];
+      var accentShort = { blue: "蓝", purple: "紫", gold: "金", green: "绿", rose: "玫", mono: "素" };
+      var aBtns = [];
+      for (var j = 0; j < accentKeys.length; j++) {
+        aBtns.push(
+          UI.Button({
+            key: "a-" + accentKeys[j],
+            text: accentShort[accentKeys[j]],
+            weight: 1,
+            enabled: theme.accent !== accentKeys[j],
+            onClick: (function (key) {
+              return function () { applyTheme({ accent: key }); };
+            })(accentKeys[j])
+          })
+        );
+      }
+      nodes.push(labeledRow("row-accent", "强调", aBtns));
+
+      nodes.push(
+        labeledRow("row-zoom", "整页", [
+          UI.Button({
+            key: "zoom-minus",
+            text: "−",
+            weight: 1,
+            enabled: Number(theme.zoom) > 80,
+            onClick: function () { applyTheme({ zoom: Number(theme.zoom) - 10 }); }
+          }),
+          UI.Text({
+            key: "zoom-val",
+            text: "整页 " + theme.zoom + "%",
+            style: "bodySmall",
+            color: "#e2c98a",
+            fontWeight: "700"
+          }),
+          UI.Button({
+            key: "zoom-plus",
+            text: "＋",
+            weight: 1,
+            enabled: Number(theme.zoom) < 200,
+            onClick: function () { applyTheme({ zoom: Number(theme.zoom) + 10 }); }
+          })
+        ])
+      );
+
+      nodes.push(
+        labeledRow("row-reset", "复位", [
+          UI.Button({
+            key: "reset-all",
+            text: "恢复默认外观",
+            weight: 1,
+            onClick: function () {
+              var def = themeLib.resolve(themeLib.DEFAULTS);
+              setTheme(def);
+              themeLib.save(def);
+              setTick(tick + 1);
+            }
+          })
+        ])
+      );
+    }
+
+    return UI.Column(
+      {
+        key: "style-bar",
+        fillMaxWidth: true,
+        spacing: 4,
+        padding: { horizontal: 12, vertical: 8 },
+        modifier: ctx.Modifier
+          .background({ value: "#1a2130", alpha: 0.98 }, { cornerRadius: 14 })
+          .border(1, { value: "#7aa2f7", alpha: 0.30 }, { cornerRadius: 14 })
+      },
+      nodes
     );
   }
 
@@ -725,8 +1120,10 @@ function Screen(ctx) {
       var next = Math.max(0, Number(target));
       if (next > Number(totalPages) - 1) next = Number(totalPages) - 1;
       if (next === Number(pageNo)) return;
+      CUR_PAGE = next;
       setPageNo(next);
-      setTick(tick + 1);
+      /* 不推 tick。以前这里会重建 WebView，每翻一页都要把六兆多的页面
+         重传一遍。现在只改页码，页面自己会来取新正文。 */
     }
 
     var pagerBar = totalPages > 1
@@ -762,7 +1159,34 @@ function Screen(ctx) {
         )
       : null;
 
-    var children = [
+    /* 顺序从上到下：提示条、正文、翻页、外观面板、底部按钮。
+       之前用位置下标插入，加了提示条之后翻页就被顶到了正文上面，
+       这里改成按语义依次组装，谁在谁下面一眼能看出来。 */
+    var children = [];
+
+    if (Number(markHeld) > 0 || markToast) {
+      children.push(
+        UI.Column(
+          {
+            key: "mark-hint",
+            fillMaxWidth: true,
+            padding: { horizontal: 14, vertical: 6 }
+          },
+          [
+            UI.Text({
+              key: "mark-hint-text",
+              text: markToast
+                ? markToast
+                : "已暂存 " + markHeld + " 段，翻页可继续划，点「同步到书」收尾",
+              style: "bodySmall",
+              color: markToast ? "#9ee8b8" : "#e2c98a"
+            })
+          ]
+        )
+      );
+    }
+
+    children.push(
       UI.WebView({
         weight: 1,
         fillMaxWidth: true,
@@ -772,10 +1196,18 @@ function Screen(ctx) {
         javaScriptEnabled: true,
         domStorageEnabled: true,
         supportZoom: false,
+        builtInZoomControls: false,
+        displayZoomControls: false,
         useWideViewPort: true,
         loadWithOverviewMode: false,
         onInterceptRequest: handleRequest
-      }),
+      })
+    );
+
+    if (pagerBar) children.push(pagerBar);
+    if (stylePanel) children.push(styleBar());
+
+    children.push(
       UI.Column(
         {
           fillMaxWidth: true,
@@ -796,9 +1228,16 @@ function Screen(ctx) {
                 })
               ),
               UI.Button(
-                { key: "btn-style2", onClick: function () { setMode("appearance"); }, weight: 1 },
+                {
+                  key: "btn-style2",
+                  onClick: function () {
+                    setStylePanel(!stylePanel);
+                    if (stylePanel) setAdv(false);
+                  },
+                  weight: 1
+                },
                 UI.Text({
-                  text: "外观",
+                  text: stylePanel ? "收起外观" : "外观",
                   style: "labelMedium",
                   color: "#c8d3e6",
                   fontWeight: "700"
@@ -808,9 +1247,7 @@ function Screen(ctx) {
           )
         ]
       )
-    ];
-
-    if (pagerBar) children.splice(1, 0, pagerBar);
+    );
 
     return UI.Column(
       { fillMaxSize: true, backgroundColor: "#0b0d12" },
